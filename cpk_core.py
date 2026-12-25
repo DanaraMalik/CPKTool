@@ -7,7 +7,7 @@ Alur:
   extract(cpk, folder)           -> bongkar semua file + tulis _cpk_manifest.json
   build(folder, cpk_baru, asli)  -> susun ulang jadi .cpk dari folder hasil bongkar
 """
-import os, io, sys, json, struct, zlib, hashlib, base64, sys
+import os, io, sys, json, struct, zlib, hashlib, base64, re
 from array import array
 
 MANIFEST = '_cpk_manifest.json'
@@ -244,6 +244,63 @@ def wesys_encode(data, info):
             struct.pack('<II', csz, usz) + body + b'\x00' * info.get('tail', 0))
 
 
+# ---------------------------------------------------------------- nama ter-hash
+# CPK versi baru menyimpan nama = SHA-256(path HURUF BESAR), tanpa folder.
+_KNOWN = "eNqVV01z2jAQvefHYMJHwxVwkukkM80UWo6MbK+xiix5pDWJ++srG6YoRLKlgzRm973V25W1WESSSKGk/BARxvYZzfOR/n2XOOxpQe12UZaCR4BpRKoKiCQ8hWglBKpXqnCUUO7APDNxggHMGyMNyOV/wy20ApUl0UorcnvWgmcUqeAOSCvV7loThIOQzRZIaRN6QVFsHB5B0qLHpZdWCLIHEQMDhJ61W9Ar5cce95akSFM1jHgSsiTuQnXQ30TSDhMDEspcyFLbe0OVFWC3KSuQWAyiHjnKZhC1Ye6tvKK2opaclMAxALpUih54IGmgRl8Jb0JRr6p9pejNm/7MBom/OHVmULuLHINMHK5nLSOGnHLH4eyOud11Pt19vqGyn1G95+gMGTpIZ9TmSF2d5Azwev1voG/DYXcAR9a4EQob5qjhpoKUEuZXLgf4hXLHm7NBktG67HX+kJmr9ibiO9eNOAf91NMYLoQd0EPhyKG3nfl1srafuz19m7EDgoUl266gKZFZlFMG7cnUyZ62JNHblqqTia05zbW8CPVS0f143I59/Pi0v1e4l0CYPqK38Z2cCc+COVMZznl+8Ve3aEfHmmHhx5nctyOsCgbHuwoGx7sKBiegCpNZOwIzunL8M7pygtQ9dFOoPoMVoNBgBWlcdFOoRoMVoNFg+b8ZJisks/msmwIzM1n+mZks/8xMVlBm824KzcxgBWRmsAI0Th/aEabQ4HjrMzjedTc4/hnNx4tJNwWt9Znl26k/s755srR/LZg4/21mdVk2I/zAO9B3SduVMndcQQ8grXb99WK3oz3On4pHSn/tZhFJk+hhvF/G8Ug/mo73q+P94rBEOgq7ohI+7HZlV1Q54shaWe2qssfBwmGv7fFrBVb7X3ucf0R2zxI="
+EXTRA_NAMES = 'nama_tambahan.txt'          # opsional, satu path per baris, di folder CPK
+_HEX64 = re.compile(r'^[0-9a-fA-F]{64}$')
+_LANG = ('ara bra chi eng fra ger ind ita jpn kor mex msa por rus spa tha tur use zha '
+         'dut pol swe gre cze den fin nor hun rum').split()
+_KIT = ('1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th',
+        'GK1st', 'GK2nd', 'GK3rd', 'GK4th')
+
+
+def name_hash(path):
+    return hashlib.sha256(path.strip('/').upper().encode('utf-8')).hexdigest()
+
+
+def _candidates(cpk_path):
+    extra = os.path.join(os.path.dirname(os.path.abspath(cpk_path)), EXTRA_NAMES)
+    if os.path.isfile(extra):
+        with open(extra, encoding='utf-8-sig', errors='replace') as f:
+            for line in f:
+                line = line.strip().replace('\\', '/').strip('/')
+                if line:
+                    yield line
+    for p in zlib.decompress(base64.b64decode(_KNOWN)).decode('utf-8').split('\n'):
+        yield p
+    for lg in _LANG:
+        yield lg + '/string/all_diff.str'
+        for i in range(100):
+            yield '%s/sound/acb/%02d_ADD.acb' % (lg, i)
+            yield '%s/sound/awb/%02d_ADD.awb' % (lg, i)
+    for t in range(1, 20000):
+        for k in _KIT:
+            yield 'common/etc/uniform/team/%d/%d_DEF_%s_realUni.bin' % (t, t, k)
+
+
+def resolve_names(files, cpk_path):
+    """Ganti dir/name yang berupa hash dengan path asli bila diketahui."""
+    want = {}
+    for fi in files:
+        if _HEX64.match(fi['name']):
+            want.setdefault(fi['name'].lower(), []).append(fi)
+    if not want:
+        return
+    for path in _candidates(cpk_path):
+        h = name_hash(path)
+        if h in want:
+            for fi in want.pop(h):
+                d, _, n = path.strip('/').rpartition('/')
+                if '..' not in path.split('/'):
+                    fi['dir'], fi['name'] = d, n
+            if not want:
+                return
+    for lst in want.values():
+        for fi in lst:
+            fi['dir'] = (fi['dir'] + '/_belum_dikenal').strip('/')
+
+
 # ---------------------------------------------------------------- CPK reader
 class CPK:
     def __init__(self, path):
@@ -285,6 +342,10 @@ class CPK:
                                'name': r['FileName'], 'size': r['FileSize'],
                                'esize': r.get('ExtractSize') or r['FileSize'],
                                'off': r['FileOffset'] + base, 'id': r.get('ID')})
+        for fi in self.files:                     # nama asli di dalam CPK
+            fi['cpk_dir'], fi['cpk_name'] = fi['dir'], fi['name']
+        self.hashed = any(_HEX64.match(x['name']) for x in self.files)
+        resolve_names(self.files, self.path)
 
     def read_raw(self, fi):
         self.f.seek(fi['off'])
@@ -371,6 +432,7 @@ def extract(cpk_path, outdir, progress=None, decode=True):
             if crila:
                 data = crilayla(raw)
             ent = {'dir': fi['dir'], 'name': fi['name'], 'id': fi['id'],
+                   'cpk_dir': fi['cpk_dir'], 'cpk_name': fi['cpk_name'],
                    'orig_off': fi['off'], 'orig_size': fi['size'],
                    'orig_esize': fi['esize'], 'crila': crila}
             if decode and is_wesys(data):
@@ -393,6 +455,7 @@ def extract(cpk_path, outdir, progress=None, decode=True):
         toc_pad = c.f.read(max(0, (c.hrow.get('ContentOffset') or toc_end) - toc_end))
         man = {
             'version': 1,
+            'hashed': c.hashed,
             'source_name': os.path.basename(cpk_path),
             'source_size': os.path.getsize(cpk_path),
             'magic_pad': c.magic_pad.hex(), 'toc_pad4': c.toc_pad.hex(),
@@ -452,12 +515,22 @@ def build(folder, out_path, original=None, progress=None):
                 if rel in known:
                     continue
                 d, _, n2 = rel.rpartition('/')
-                ents.append({'dir': d, 'name': n2, 'id': next_id, 'path': full,
-                             'rel': rel, 'new': True})
+                e = {'dir': d, 'name': n2, 'id': next_id, 'path': full,
+                     'rel': rel, 'new': True}
+                if man.get('hashed'):
+                    if _HEX64.match(n2):                       # sudah berupa hash
+                        e['cpk_dir'] = d.replace('_belum_dikenal', '').strip('/')
+                        e['cpk_name'] = n2
+                    elif not rel.endswith('/all_diff.str') and '/sound/' not in rel:
+                        e['cpk_dir'], e['cpk_name'] = '', name_hash(rel)
+                ents.append(e)
                 next_id += 1
         if not ents:
             raise CpkError('Folder kosong, tidak ada file untuk dimasukkan.')
-        toc_order = sorted(ents, key=lambda e: e['rel'])
+        for e in ents:
+            e.setdefault('cpk_dir', e['dir'])
+            e.setdefault('cpk_name', e['name'])
+        toc_order = sorted(ents, key=lambda e: (e['cpk_dir'] + '/' + e['cpk_name']).strip('/'))
         data_order = sorted(ents, key=lambda e: e['id'])
 
         hdr_cols = _cols_from_json(man['hdr_cols'])
@@ -468,7 +541,7 @@ def build(folder, out_path, original=None, progress=None):
         def toc_rows():
             rows = []
             for e in toc_order:
-                rows.append({'DirName': e['dir'], 'FileName': e['name'],
+                rows.append({'DirName': e['cpk_dir'], 'FileName': e['cpk_name'],
                              'FileSize': e.get('size', 0), 'ExtractSize': e.get('esize', 0),
                              'FileOffset': e.get('rel_off', 0), 'ID': e['id'],
                              'UserString': '<NULL>'})
